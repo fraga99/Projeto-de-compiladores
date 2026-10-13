@@ -1,0 +1,146 @@
+options
+{
+    STATIC = false;
+}
+
+PARSER_BEGIN(MiniKotlin)
+
+import java.io.*;
+
+public class MiniKotlin
+{
+    public static void main(String[] args) throws Exception
+    {
+        // Garante que acentos sejam exibidos corretamente, independente do
+        // encoding padrao do terminal/sistema operacional.
+        PrintStream saida = new PrintStream(System.out, true, "UTF-8");
+        System.setOut(saida);
+
+        if (args.length < 1)
+        {
+            System.out.println("Uso: java MiniKotlin <arquivo>");
+            return;
+        }
+
+        MiniKotlin analisador = new MiniKotlin(new InputStreamReader(new FileInputStream(args[0]), "UTF-8"));
+        Token tok;
+
+        while (true)
+        {
+            tok = analisador.getNextToken();
+            if (tok.kind == EOF)
+                break;
+            System.out.println(descricao(tok.kind) + ": " + tok.image);
+        }
+    }
+
+    static String descricao(int kind)
+    {
+        switch (kind)
+        {
+            case FUN: case MAIN: case VAR: case IF: case WHILE: case RETURN:
+            case PRINT: case READFLOAT: case TRUE: case FALSE:
+            case TFLOAT: case TBOOLEAN: case TVOID:
+                return "Palavra reservada";
+
+            case LPAREN:     return "Abre parenteses";
+            case RPAREN:     return "Fecha parenteses";
+            case LBRACE:     return "Abre Chaves";
+            case RBRACE:     return "Fecha chaves";
+            case COLON:      return "Dois pontos";
+            case SEMICOLON:  return "Ponto e virgula";
+            case COMMA:      return "Virgula";
+            case ASSIGN:     return "Atribuicao";
+            case EQ:         return "Igual";
+            case PLUS:       return "Soma";
+            case MINUS:      return "Subtracao";
+            case TIMES:      return "Multiplicacao";
+            case DIVIDE:     return "Divisao";
+            case AND:        return "E logico";
+            case OR:         return "Ou logico";
+            case LT:         return "Menor que";
+            case GT:         return "Maior que";
+            case ID:         return "Identificador";
+            case NUMLITERAL: return "Numero";
+
+            default: return "Token desconhecido";
+        }
+    }
+}
+
+PARSER_END(MiniKotlin)
+
+SKIP:
+{
+    " " | "\t" | "\n" | "\r"
+}
+
+SPECIAL_TOKEN:
+{
+    < COMMENT: "//" (~["\n","\r"])* >
+}
+
+/* Palavras reservadas - precisam ser declaradas antes do TOKEN_id, para
+   terem prioridade sobre ele quando o lexema coincidir (ex: "fun" nao
+   deve virar um Identificador). */
+TOKEN:
+{
+    < FUN:       "fun" >
+  | < MAIN:      "main" >
+  | < VAR:       "var" >
+  | < IF:        "if" >
+  | < WHILE:     "while" >
+  | < RETURN:    "return" >
+  | < PRINT:     "print" >
+  | < READFLOAT: "readFloat" >
+  | < TRUE:      "true" >
+  | < FALSE:     "false" >
+  | < TFLOAT:    "Float" >
+  | < TBOOLEAN:  "Boolean" >
+  | < TVOID:     "Void" >
+}
+
+/* Simbolos e operadores da gramatica */
+TOKEN:
+{
+    < LPAREN:    "(" >
+  | < RPAREN:    ")" >
+  | < LBRACE:    "{" >
+  | < RBRACE:    "}" >
+  | < COLON:     ":" >
+  | < SEMICOLON: ";" >
+  | < COMMA:     "," >
+  | < EQ:        "==" >
+  | < ASSIGN:    "=" >
+  | < AND:       "&&" >
+  | < OR:        "||" >
+  | < LT:        "<" >
+  | < GT:        ">" >
+  | < PLUS:      "+" >
+  | < MINUS:     "-" >
+  | < TIMES:     "*" >
+  | < DIVIDE:    "/" >
+}
+
+/* TOKEN_numliteral -> digitos facao_opcional expoente_opcional
+   TOKEN_id          -> letra letraoudigito* finalsublinhado*  (finalsublinhado = "_" letraoudigito+) */
+TOKEN:
+{
+    < NUMLITERAL: (["0"-"9"])+ ("." (["0"-"9"])+)? ("E" (["+","-"])? (["0"-"9"])+)? >
+  | < ID: ["a"-"z","A"-"Z"] (["a"-"z","A"-"Z","0"-"9"])* ("_" (["a"-"z","A"-"Z","0"-"9"])+)* >
+}
+
+/* Producao minima, exigida pelo JavaCC (nao e usada diretamente -
+   o main() acima consome os tokens chamando getNextToken()). */
+void Start() :
+{}
+{
+    (
+        <FUN> | <MAIN> | <VAR> | <IF> | <WHILE> | <RETURN> | <PRINT> | <READFLOAT>
+      | <TRUE> | <FALSE> | <TFLOAT> | <TBOOLEAN> | <TVOID>
+      | <LPAREN> | <RPAREN> | <LBRACE> | <RBRACE> | <COLON> | <SEMICOLON> | <COMMA>
+      | <EQ> | <ASSIGN> | <AND> | <OR> | <LT> | <GT> | <PLUS> | <MINUS> | <TIMES> | <DIVIDE>
+      | <NUMLITERAL> | <ID>
+    )*
+    <EOF>
+}
