@@ -1,0 +1,624 @@
+options
+{
+    STATIC = false;
+}
+
+PARSER_BEGIN(MiniKotlin)
+
+import ast.*;
+import java.io.*;
+import java.util.ArrayList;
+
+public class MiniKotlin
+{
+    /* ==============================================================
+       MAIN: le o arquivo MiniKotlin, constroi a arvore sintatica e gera o codigo Java equivalente.
+       ============================================================== */
+    public static void main(String args[]) throws Exception
+    {
+        PrintStream saida = new PrintStream(System.out, true, "UTF-8");
+        System.setOut(saida);
+
+        if (args.length < 1)
+        {
+            System.out.println("Uso: java MiniKotlin <arquivo.kt>");
+            return;
+        }
+
+        try
+        {
+            // abrir o arquivo passado por linha de comando
+            FileInputStream fs = new FileInputStream(new File(args[0]));
+
+            // instanciar o parser passando o arquivo MiniKotlin
+            MiniKotlin parser = new MiniKotlin(new InputStreamReader(fs, "UTF-8"));
+
+            // primeira regra do parser: devolve a arvore sintatica
+            Prog arvore = parser.KOTLIN();
+
+            // passa a arvore para o gerador de codigo (alvo: Java)
+            geraCodigo(arvore, args[0]);
+        }
+        catch (ParseException e)
+        {
+            System.out.println("Erro sintatico:\n" + e.getMessage());
+            System.exit(1);
+        }
+        catch (TokenMgrError e)
+        {
+            System.out.println("Erro lexico:\n" + e.getMessage());
+            System.exit(1);
+        }
+        catch (IOException e)
+        {
+            System.out.println("Erro de leitura/escrita de arquivo:\n" + e.getMessage());
+            System.exit(1);
+        }
+    }
+
+    /* ==============================================================
+       GERADOR DE CODIGO JAVA
+       Percorre a arvore sintatica e escreve um arquivo <nome>.java,
+       onde <nome> e o nome do arquivo de entrada sem a extensao.
+       ============================================================== */
+
+    // Palavras que nao podem ser usadas como nome em Java (ou que
+    // quebrariam o codigo gerado). Identificadores MiniKotlin iguais a
+    // elas recebem um "_" no final, que nunca colide com um
+    // identificador MiniKotlin (eles nao terminam em "_").
+    static final String[] RESERVADAS = {
+        "abstract", "assert", "boolean", "break", "byte", "case", "catch",
+        "char", "class", "const", "continue", "default", "do", "double",
+        "else", "enum", "extends", "final", "finally", "float", "for",
+        "goto", "if", "implements", "import", "instanceof", "int",
+        "interface", "long", "native", "new", "package", "private",
+        "protected", "public", "return", "short", "static", "strictfp",
+        "super", "switch", "synchronized", "this", "throw", "throws",
+        "transient", "try", "void", "volatile", "while", "true", "false",
+        "null", "record", "yield", "java", "System", "String", "Object",
+        "Math", "Integer", "Double", "Character", "toString", "hashCode",
+        "equals", "getClass", "notify", "notifyAll", "wait", "clone",
+        "finalize"
+    };
+
+    // Classes que existem junto do compilador: o arquivo gerado nao
+    // pode ter o mesmo nome, senao sobrescreveria o compilador.
+    static final String[] CLASSES_DO_COMPILADOR = {
+        "MiniKotlin", "MiniKotlinConstants", "MiniKotlinTokenManager",
+        "Token", "ParseException", "TokenMgrError", "SimpleCharStream"
+    };
+
+    public static void geraCodigo(Prog prog, String arquivo) throws IOException
+    {
+        File entrada = new File(arquivo);
+        String classe = nomeClasse(entrada.getName());
+        File dir = entrada.getAbsoluteFile().getParentFile();
+        File saida = new File(dir, classe + ".java");
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("// Codigo Java gerado pelo compilador MiniKotlin a partir de ");
+        sb.append(entrada.getName()).append("\n");
+        sb.append("public class ").append(classe).append(" {\n\n");
+        sb.append("    static java.util.Scanner _in = ");
+        sb.append("new java.util.Scanner(System.in).useLocale(java.util.Locale.US);\n\n");
+
+        // funcao main
+        sb.append("    public static void main(String[] _args) {\n");
+        genVars(sb, prog.main.vars, 2);
+        genComandos(sb, prog.main.coms, 2, "Void");
+        sb.append("    }\n");
+
+        // demais funcoes
+        for (int i = 0; i < prog.fun.size(); i++)
+            genFun(sb, prog.fun.get(i));
+
+        sb.append("}\n");
+
+        PrintWriter pw = new PrintWriter(new OutputStreamWriter(new FileOutputStream(saida), "UTF-8"));
+        try
+        {
+            pw.print(sb.toString());
+        }
+        finally
+        {
+            pw.close();
+        }
+
+        System.out.println("Arquivo Java gerado: " + saida.getPath());
+    }
+
+    static void genFun(StringBuilder sb, Fun f)
+    {
+        sb.append("\n    static ").append(tipoJava(f.retorno)).append(" ");
+        sb.append(nomeJava(f.nome)).append("(");
+        for (int i = 0; i < f.params.size(); i++)
+        {
+            if (i > 0)
+                sb.append(", ");
+            sb.append(tipoJava(f.params.get(i).type)).append(" ");
+            sb.append(nomeJava(f.params.get(i).var));
+        }
+        sb.append(") {\n");
+
+        genVars(sb, f.vars, 2);
+        genComandos(sb, f.body, 2, f.retorno);
+
+        // O Java exige "return" em todos os caminhos de uma funcao nao
+        // void. Se o corpo nao termina com um return, acrescenta um
+        // retorno padrao.
+        if (!f.retorno.equals("Void"))
+        {
+            boolean terminaComReturn = false;
+            if (f.body.size() > 0)
+                terminaComReturn = (f.body.get(f.body.size() - 1) instanceof CReturn);
+            if (!terminaComReturn)
+                sb.append(ind(2)).append("return ").append(valorPadrao(f.retorno)).append("; // retorno padrao\n");
+        }
+
+        sb.append("    }\n");
+    }
+
+    // variaveis locais: sao inicializadas para o Java nao reclamar de
+    // "variavel pode nao ter sido inicializada".
+    static void genVars(StringBuilder sb, ArrayList<VarDecl> vars, int nivel)
+    {
+        for (int i = 0; i < vars.size(); i++)
+        {
+            VarDecl v = vars.get(i);
+            sb.append(ind(nivel)).append(tipoJava(v.type)).append(" ");
+            sb.append(nomeJava(v.var)).append(" = ").append(valorPadrao(v.type)).append(";\n");
+        }
+    }
+
+    static void genComandos(StringBuilder sb, ArrayList<Comando> coms, int nivel, String retorno)
+    {
+        for (int i = 0; i < coms.size(); i++)
+            genComando(sb, coms.get(i), nivel, retorno);
+    }
+
+    static void genComando(StringBuilder sb, Comando c, int nivel, String retorno)
+    {
+        String ind = ind(nivel);
+
+        if (c instanceof CAtribuicao)
+        {
+            CAtribuicao a = (CAtribuicao) c;
+            sb.append(ind).append(nomeJava(a.var)).append(" = ").append(genExpTopo(a.exp)).append(";\n");
+        }
+        else if (c instanceof CReadInput)
+        {
+            CReadInput r = (CReadInput) c;
+            sb.append(ind).append(nomeJava(r.var)).append(" = _in.nextFloat();\n");
+        }
+        else if (c instanceof CChamadaFun)
+        {
+            CChamadaFun ch = (CChamadaFun) c;
+            sb.append(ind).append(nomeJava(ch.fun)).append("(").append(genArgs(ch.args)).append(");\n");
+        }
+        else if (c instanceof CIf)
+        {
+            CIf i = (CIf) c;
+            sb.append(ind).append("if (").append(genExpTopo(i.exp)).append(") {\n");
+            genComandos(sb, i.bloco, nivel + 1, retorno);
+            sb.append(ind).append("}\n");
+        }
+        else if (c instanceof CWhile)
+        {
+            CWhile w = (CWhile) c;
+            sb.append(ind).append("while (").append(genExpTopo(w.exp)).append(") {\n");
+            genComandos(sb, w.bloco, nivel + 1, retorno);
+            sb.append(ind).append("}\n");
+        }
+        else if (c instanceof CPrint)
+        {
+            CPrint p = (CPrint) c;
+            sb.append(ind).append("System.out.println(").append(genExpTopo(p.exp)).append(");\n");
+        }
+        else if (c instanceof CReturn)
+        {
+            CReturn r = (CReturn) c;
+            if (retorno.equals("Void"))
+                sb.append(ind).append("return; // main/Void: valor de retorno ignorado\n");
+            else
+                sb.append(ind).append("return ").append(genExpTopo(r.exp)).append(";\n");
+        }
+        else
+            throw new RuntimeException("Comando desconhecido na arvore sintatica");
+    }
+
+    // expressao completa, sempre entre parenteses nas operacoes
+    static String genExp(Exp e)
+    {
+        if (e instanceof EOpExp)
+        {
+            EOpExp o = (EOpExp) e;
+            return "(" + genExp(o.arg1) + " " + o.op + " " + genExp(o.arg2) + ")";
+        }
+        if (e instanceof EVar)
+            return nomeJava(((EVar) e).var);
+        if (e instanceof EFloat)
+            return literalFloat(((EFloat) e).value);
+        if (e instanceof ETrue)
+            return "true";
+        if (e instanceof EFalse)
+            return "false";
+        if (e instanceof EChamadaFun)
+        {
+            EChamadaFun ch = (EChamadaFun) e;
+            return nomeJava(ch.fun) + "(" + genArgs(ch.args) + ")";
+        }
+        throw new RuntimeException("Expressao desconhecida na arvore sintatica");
+    }
+
+    // igual a genExp, mas sem os parenteses mais externos (para usar
+    // em if, while, atribuicoes, argumentos, etc.)
+    static String genExpTopo(Exp e)
+    {
+        if (e instanceof EOpExp)
+        {
+            EOpExp o = (EOpExp) e;
+            return genExp(o.arg1) + " " + o.op + " " + genExp(o.arg2);
+        }
+        return genExp(e);
+    }
+
+    static String genArgs(ArrayList<Exp> args)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < args.size(); i++)
+        {
+            if (i > 0)
+                sb.append(", ");
+            sb.append(genExpTopo(args.get(i)));
+        }
+        return sb.toString();
+    }
+
+    static String literalFloat(float v)
+    {
+        if (Float.isInfinite(v))
+            return "Float.POSITIVE_INFINITY";
+        return Float.toString(v) + "f";
+    }
+
+    static String tipoJava(String t)
+    {
+        if (t.equals("Float"))
+            return "float";
+        if (t.equals("Boolean"))
+            return "boolean";
+        return "void";
+    }
+
+    static String valorPadrao(String t)
+    {
+        if (t.equals("Boolean"))
+            return "false";
+        return "0.0f";
+    }
+
+    static String nomeJava(String id)
+    {
+        for (int i = 0; i < RESERVADAS.length; i++)
+            if (RESERVADAS[i].equals(id))
+                return id + "_";
+        return id;
+    }
+
+    static String ind(int nivel)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < nivel; i++)
+            sb.append("    ");
+        return sb.toString();
+    }
+
+    // nome do arquivo de entrada sem extensao, transformado em um nome
+    // de classe Java valido
+    static String nomeClasse(String arquivo)
+    {
+        String base = arquivo;
+        int p = base.lastIndexOf('.');
+        if (p > 0)
+            base = base.substring(0, p);
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < base.length(); i++)
+        {
+            char c = base.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                         || (c >= '0' && c <= '9') || c == '_';
+            sb.append(ok ? c : '_');
+        }
+        if (sb.length() > 0 && sb.charAt(0) >= '0' && sb.charAt(0) <= '9')
+            sb.insert(0, '_');
+
+        String nome = sb.toString();
+        if (nome.length() == 0 || nome.equals("_"))
+            nome = "Programa";
+        for (int i = 0; i < RESERVADAS.length; i++)
+            if (RESERVADAS[i].equals(nome))
+                nome = nome + "_";
+        for (int i = 0; i < CLASSES_DO_COMPILADOR.length; i++)
+            if (CLASSES_DO_COMPILADOR[i].equals(nome))
+                nome = nome + "_saida";
+        return nome;
+    }
+}
+
+PARSER_END(MiniKotlin)
+
+/* ------------------------------------------------------------------
+   ANALISADOR LEXICO (o mesmo dos trabalhos anteriores)
+   ------------------------------------------------------------------ */
+
+SKIP:
+{
+    " " | "\t" | "\n" | "\r"
+}
+
+SPECIAL_TOKEN:
+{
+    < COMMENT: "//" (~["\n","\r"])* >
+}
+
+/* Palavras reservadas: declaradas antes de ID para terem prioridade. */
+TOKEN:
+{
+    < FUN:       "fun" >
+  | < MAIN:      "main" >
+  | < VAR:       "var" >
+  | < IF:        "if" >
+  | < WHILE:     "while" >
+  | < RETURN:    "return" >
+  | < PRINT:     "print" >
+  | < READFLOAT: "readFloat" >
+  | < TRUE:      "true" >
+  | < FALSE:     "false" >
+  | < TFLOAT:    "Float" >
+  | < TBOOLEAN:  "Boolean" >
+  | < TVOID:     "Void" >
+}
+
+/* Simbolos e operadores */
+TOKEN:
+{
+    < LPAREN:    "(" >
+  | < RPAREN:    ")" >
+  | < LBRACE:    "{" >
+  | < RBRACE:    "}" >
+  | < COLON:     ":" >
+  | < SEMICOLON: ";" >
+  | < COMMA:     "," >
+  | < EQ:        "==" >
+  | < ASSIGN:    "=" >
+  | < AND:       "&&" >
+  | < OR:        "||" >
+  | < LT:        "<" >
+  | < GT:        ">" >
+  | < PLUS:      "+" >
+  | < MINUS:     "-" >
+  | < TIMES:     "*" >
+  | < DIVIDE:    "/" >
+}
+
+/* TOKEN_numliteral e TOKEN_id */
+TOKEN:
+{
+    < NUMLITERAL: (["0"-"9"])+ ("." (["0"-"9"])+)? ("E" (["+","-"])? (["0"-"9"])+)? >
+  | < ID: ["a"-"z","A"-"Z"] (["a"-"z","A"-"Z","0"-"9"])* ("_" (["a"-"z","A"-"Z","0"-"9"])+)* >
+}
+
+/* ------------------------------------------------------------------
+   ANALISADOR SINTATICO + ACOES SEMANTICAS (arvore sintatica)
+
+   A gramatica e a mesma do trabalho 3 (sem recursao a esquerda e com
+   fatoracao a esquerda). Cada regra agora devolve um no da arvore
+   sintatica (classes do pacote ast):
+
+   KOTLIN   -> Prog          MAIN        -> Main
+   VARDECL  -> ArrayList<VarDecl>
+   SEQCOMANDOS -> ArrayList<Comando>
+   COMANDO  -> CAtribuicao | CReadInput | CChamadaFun | CIf | CWhile
+               | CReturn | CPrint
+   EXP/FATOR -> EOpExp | EVar | EFloat | ETrue | EFalse | EChamadaFun
+   FUNC     -> Fun           LISTAARG    -> ArrayList<ParamFormalFun>
+   LISTAEXP -> ArrayList<Exp>
+   ------------------------------------------------------------------ */
+
+/* KOTLIN -> MAIN FUNC? */
+Prog KOTLIN() :
+{
+    Main m;
+    ArrayList<Fun> funs = new ArrayList<Fun>();
+}
+{
+    m = MainProg() ( funs = Funcs() )? <EOF>
+    { return new Prog(m, funs); }
+}
+
+/* MAIN -> "fun" "main" "(" ")" "{" VARDECL SEQCOMANDOS "}" */
+Main MainProg() :
+{
+    ArrayList<VarDecl> vars;
+    ArrayList<Comando> coms;
+}
+{
+    <FUN> <MAIN> <LPAREN> <RPAREN> <LBRACE> vars = VarDecls() coms = SeqComandos() <RBRACE>
+    { return new Main(vars, coms); }
+}
+
+/* VARDECL -> ( "var" id ":" TIPO ";" )* */
+ArrayList<VarDecl> VarDecls() :
+{
+    ArrayList<VarDecl> lista = new ArrayList<VarDecl>();
+    Token id;
+    String tipo;
+}
+{
+    (
+        <VAR> id = <ID> <COLON> tipo = Tipo() <SEMICOLON>
+        { lista.add(new VarDecl(tipo, id.image)); }
+    )*
+    { return lista; }
+}
+
+/* TIPO -> "Float" | "Boolean" | "Void" */
+String Tipo() :
+{}
+{
+    <TFLOAT>   { return "Float"; }
+  | <TBOOLEAN> { return "Boolean"; }
+  | <TVOID>    { return "Void"; }
+}
+
+/* SEQCOMANDOS -> ( COMANDO )* */
+ArrayList<Comando> SeqComandos() :
+{
+    ArrayList<Comando> lista = new ArrayList<Comando>();
+    Comando c;
+}
+{
+    ( c = Cmd() { lista.add(c); } )*
+    { return lista; }
+}
+
+/* COMANDO */
+Comando Cmd() :
+{
+    Token id = null;
+    Token t = null;
+    Exp e = null;
+    ArrayList<Exp> args = new ArrayList<Exp>();
+    ArrayList<Comando> bloco = null;
+    Comando c = null;
+}
+{
+    id = <ID>
+    (
+        <ASSIGN>
+        (
+            <READFLOAT> <LPAREN> <RPAREN>
+            { c = new CReadInput(id.beginLine, id.image); }
+          | e = Expressao()
+            { c = new CAtribuicao(id.beginLine, id.image, e); }
+        )
+        <SEMICOLON>
+      | <LPAREN> ( args = ListaExp() )? <RPAREN> <SEMICOLON>
+        { c = new CChamadaFun(id.beginLine, id.image, args); }
+    )
+    { return c; }
+
+  | t = <IF> e = Expressao() <LBRACE> bloco = SeqComandos() <RBRACE> <SEMICOLON>
+    { return new CIf(t.beginLine, e, bloco); }
+
+  | t = <WHILE> e = Expressao() <LBRACE> bloco = SeqComandos() <RBRACE> <SEMICOLON>
+    { return new CWhile(t.beginLine, e, bloco); }
+
+  | t = <RETURN> e = Expressao() <SEMICOLON>
+    { return new CReturn(t.beginLine, e); }
+
+  | t = <PRINT> e = Expressao() <SEMICOLON>
+    { return new CPrint(t.beginLine, e); }
+}
+
+/* EXP -> "(" EXP OP EXP ")" | FATOR */
+Exp Expressao() :
+{
+    Exp e1;
+    Exp e2;
+    String op;
+    Exp f;
+}
+{
+    <LPAREN> e1 = Expressao() op = Operador() e2 = Expressao() <RPAREN>
+    { return new EOpExp(op, e1, e2); }
+  | f = Fator()
+    { return f; }
+}
+
+/* FATOR -> id | id "(" LISTAEXP? ")" | numliteral | "true" | "false" */
+Exp Fator() :
+{
+    Token id;
+    Token n;
+    ArrayList<Exp> args = new ArrayList<Exp>();
+    boolean chamada = false;
+}
+{
+    id = <ID> ( <LPAREN> ( args = ListaExp() )? <RPAREN> { chamada = true; } )?
+    {
+        if (chamada)
+            return new EChamadaFun(id.image, args);
+        return new EVar(id.image);
+    }
+  | n = <NUMLITERAL> { return new EFloat(Float.parseFloat(n.image)); }
+  | <TRUE>           { return new ETrue(); }
+  | <FALSE>          { return new EFalse(); }
+}
+
+/* OP -> "+" | "-" | "*" | "/" | "&&" | "||" | "<" | ">" | "==" */
+String Operador() :
+{
+    Token t;
+}
+{
+    (
+        t = <PLUS> | t = <MINUS> | t = <TIMES> | t = <DIVIDE> | t = <AND>
+      | t = <OR>   | t = <LT>    | t = <GT>    | t = <EQ>
+    )
+    { return t.image; }
+}
+
+/* LISTAEXP -> EXP ( "," EXP )* */
+ArrayList<Exp> ListaExp() :
+{
+    ArrayList<Exp> lista = new ArrayList<Exp>();
+    Exp e;
+}
+{
+    e = Expressao() { lista.add(e); }
+    ( <COMMA> e = Expressao() { lista.add(e); } )*
+    { return lista; }
+}
+
+/* FUNC -> ( "fun" id "(" LISTAARG? ")" ":" TIPO "{" VARDECL SEQCOMANDOS "}" )+ */
+ArrayList<Fun> Funcs() :
+{
+    ArrayList<Fun> lista = new ArrayList<Fun>();
+    Fun f;
+}
+{
+    ( f = Func() { lista.add(f); } )+
+    { return lista; }
+}
+
+Fun Func() :
+{
+    Token id;
+    ArrayList<ParamFormalFun> params = new ArrayList<ParamFormalFun>();
+    String tipo;
+    ArrayList<VarDecl> vars;
+    ArrayList<Comando> corpo;
+}
+{
+    <FUN> id = <ID> <LPAREN> ( params = ListaArg() )? <RPAREN> <COLON> tipo = Tipo()
+    <LBRACE> vars = VarDecls() corpo = SeqComandos() <RBRACE>
+    { return new Fun(id.image, params, tipo, vars, corpo); }
+}
+
+/* LISTAARG -> id ":" TIPO ( "," id ":" TIPO )* */
+ArrayList<ParamFormalFun> ListaArg() :
+{
+    ArrayList<ParamFormalFun> lista = new ArrayList<ParamFormalFun>();
+    Token id;
+    String tipo;
+}
+{
+    id = <ID> <COLON> tipo = Tipo() { lista.add(new ParamFormalFun(tipo, id.image)); }
+    (
+        <COMMA> id = <ID> <COLON> tipo = Tipo()
+        { lista.add(new ParamFormalFun(tipo, id.image)); }
+    )*
+    { return lista; }
+}
